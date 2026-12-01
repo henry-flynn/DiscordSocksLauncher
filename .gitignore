@@ -1,0 +1,12 @@
+# Rust 编译输出与中间缓存
+/target/
+**/*.rs.bk
+
+# 运行时动态生成的本地配置与备份
+config.ini
+*.bak
+
+# 二进制可执行文件与第三方 WinDivert 驱动（建议通过 Release 打包分发）
+*.exe
+*.dll
+*.sys
