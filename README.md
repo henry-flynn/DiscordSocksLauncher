@@ -1,4 +1,4 @@
-# DiscordSocksLauncher v2.0.0
+# DiscordSocksLauncher v2.1.0
 
 **DiscordSocksLauncher** 是一个使用 Rust 编写的轻量级 Discord 启动器，用于在**不开启系统全局代理、不启用虚拟网卡（TUN）模式**的前提下，通过 WinDivert 内核级网络过滤驱动，将 Discord 客户端（完整支持 **Discord 新版 Rust 客户端 Project Phoenix `phoenix-*`** 及旧版 Electron `Update.exe` / `app-*`，覆盖文字聊天、语音通话及屏幕共享推流）的所有出站网络流量透明重定向至本地 SOCKS5 代理端口。
 
@@ -19,6 +19,7 @@
 * **全面适配 Discord 新版 Rust 客户端（Project Phoenix）**：优先按数字版本号定位最新的 `phoenix-*` 客户端并兼容旧版 Electron；自动接管独立音视频进程 `discord_media.exe` 与更新程序 `updater_bootstrap.exe`；退出看门狗仅盯核心进程（`Discord.exe`、`updater_bootstrap.exe`、`Update.exe`），避免辅助进程残留阻断自动卸载退出。
 * **极低资源占用**：原生二进制程序，无运行时虚拟机依赖，运行期间独占物理内存极低；状态面板隐藏期间自动停止 UI 刷新定时器，零后台轮询开销。
 * **精准托盘就绪收起与开机自启兼容**：启动时面板实时反馈“等待代理 -> 正在启动 Discord”状态，待 Discord 图标真正出现在托盘后自动隐藏（兼容 Win11 `^` 隐藏图标折叠区）；针对计划任务开机自启场景，监听 `TaskbarCreated` 并通过 `ChangeWindowMessageFilterEx` 放行 UIPI 广播，配合 `NIM_ADD` 自动重试机制确保托盘图标稳定显示。
+* **Windows 11 麦克风 / 摄像头权限自动巡检**：每次启动及运行期间通过 Windows 官方 WinRT `AppCapability` 只读接口检查 `Discord.exe` 与 `discord_media.exe` 的麦克风/摄像头系统授权状态（零内存读取、零系统篡改）；两项权限分别以红/黄/绿三色独立显示（被禁止红色、检测中黄色、正常绿色），正常启动或恢复授权后先亮绿展示约 1 秒再自动收进托盘，若发现权限被收回/未授权则暂停自动收起，并提供直达 `ms-settings:privacy-microphone` 与 `ms-settings:privacy-webcam` 的快捷按钮。
 * **无透明幽灵框隐藏**：不向新版 Phoenix 传入会触发透明残影的 `--start-minimized`，而是在首次启动窗口出现瞬间通过失活非客户区 + `SWP_FRAMECHANGED | SWP_HIDEWINDOW` + 恢复原前台焦点清理 DWM 边框与阴影，单次生效不干扰后续手动恢复 Discord 界面。
 * **端口热切换与持久化**：内置 Win32 原生设置面板（优化单行端口显示与对称布局），支持运行期间随时修改本地 SOCKS5 端口号（自动保存至同目录 `config.ini`），保存后立即生效，无需重启 Discord。
 * **图标嵌入与洁净卸载**：编译期自动查找项目根目录或本地 `%LocalAppData%\Discord\` 中的多尺寸 `app.ico` 嵌入 EXE，在资源管理器、任务栏、标题栏及系统托盘均清晰显示（未纳入仓库以免包含第三方二进制资源）；退出时先释放所有设备句柄再静默执行 `sc.exe stop WinDivert`，彻底清除内核驻留。

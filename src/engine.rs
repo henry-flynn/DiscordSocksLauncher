@@ -4,11 +4,12 @@ use crate::windivert::{
     WINDIVERT_FLAG_RECV_ONLY, WINDIVERT_FLAG_SNIFF, WINDIVERT_LAYER_FLOW, WINDIVERT_LAYER_NETWORK,
 };
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use std::os::windows::process::CommandExt;
@@ -16,6 +17,7 @@ use std::process::{Command, Stdio};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, MAX_PATH, RECT};
 use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, GetExtendedUdpTable};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
@@ -40,6 +42,106 @@ const DISCORD_PHOENIX_TRAY_GUID: GUID = GUID {
     data3: 0x42BA,
     data4: [0xB9, 0x4E, 0x88, 0x1F, 0xF8, 0x67, 0x24, 0x67],
 };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CapStatus {
+    Allowed,
+    DeniedByUser,
+    DeniedBySystem,
+    UserPromptRequired,
+    NotDeclared,
+    Unknown,
+}
+
+impl CapStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Allowed => "正常",
+            Self::DeniedByUser => "已被用户关闭",
+            Self::DeniedBySystem => "已被系统禁用",
+            Self::UserPromptRequired => "未授权",
+            Self::NotDeclared => "未声明",
+            Self::Unknown => "检测中",
+        }
+    }
+
+    pub fn is_denied(self) -> bool {
+        matches!(
+            self,
+            Self::DeniedByUser
+                | Self::DeniedBySystem
+                | Self::UserPromptRequired
+                | Self::NotDeclared
+        )
+    }
+
+    fn severity(self) -> u8 {
+        match self {
+            Self::DeniedBySystem => 5,
+            Self::DeniedByUser => 4,
+            Self::UserPromptRequired => 3,
+            Self::NotDeclared => 2,
+            Self::Unknown => 1,
+            Self::Allowed => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PermissionReport {
+    pub checked: bool,
+    pub mic_checked: bool,
+    pub cam_checked: bool,
+    pub mic: CapStatus,
+    pub cam: CapStatus,
+    pub media_checked: bool,
+    pub media_pid: u32,
+}
+
+impl PermissionReport {
+    pub const fn empty() -> Self {
+        Self {
+            checked: false,
+            mic_checked: false,
+            cam_checked: false,
+            mic: CapStatus::Unknown,
+            cam: CapStatus::Unknown,
+            media_checked: false,
+            media_pid: 0,
+        }
+    }
+
+    pub fn record_mic(&mut self, status: CapStatus) {
+        if !self.mic_checked || status.severity() > self.mic.severity() {
+            self.mic = status;
+        }
+        self.mic_checked = true;
+        self.checked = true;
+    }
+
+    pub fn record_cam(&mut self, status: CapStatus) {
+        if !self.cam_checked || status.severity() > self.cam.severity() {
+            self.cam = status;
+        }
+        self.cam_checked = true;
+        self.checked = true;
+    }
+
+    pub fn is_all_allowed(&self) -> bool {
+        self.mic_checked
+            && self.cam_checked
+            && self.mic == CapStatus::Allowed
+            && self.cam == CapStatus::Allowed
+    }
+
+    pub fn has_denied(&self) -> bool {
+        self.checked && (self.mic.is_denied() || self.cam.is_denied())
+    }
+
+    pub fn has_issue(&self) -> bool {
+        self.checked && (self.mic != CapStatus::Allowed || self.cam != CapStatus::Allowed)
+    }
+}
 
 pub struct ProxyEngine {
     wd: Arc<WinDivertApi>,
@@ -339,6 +441,49 @@ impl ProxyEngine {
             }
         }
         false
+    }
+
+    pub fn check_discord_permissions(&self) -> PermissionReport {
+        let mut pids = [0u32; 1024];
+        let mut bytes_needed = 0u32;
+        let ok = unsafe {
+            K32EnumProcesses(
+                pids.as_mut_ptr(),
+                (pids.len() * std::mem::size_of::<u32>()) as u32,
+                &mut bytes_needed,
+            )
+        };
+        if ok == 0 {
+            return PermissionReport::empty();
+        }
+        let count = (bytes_needed as usize / std::mem::size_of::<u32>()).min(pids.len());
+        let mut report = PermissionReport::empty();
+
+        for &pid in &pids[..count] {
+            if pid <= 4 || !self.is_discord_pid(pid) {
+                continue;
+            }
+            let Some(path) = get_process_path_lower(pid) else {
+                continue;
+            };
+            if !is_media_capable_discord_path(&self.discord_dir_lower, &path) {
+                continue;
+            }
+
+            if path.ends_with("\\discord_media.exe") {
+                report.media_checked = true;
+                report.media_pid = pid;
+            }
+
+            if let Some(mic) = check_process_capability(pid, "microphone") {
+                report.record_mic(mic);
+            }
+            if let Some(cam) = check_process_capability(pid, "webcam") {
+                report.record_cam(cam);
+            }
+        }
+
+        report
     }
 
     fn collect_discord_tray_guids(&self) -> Vec<GUID> {
@@ -807,6 +952,142 @@ fn is_core_discord_path(discord_dir_lower: &str, path_lower: &str) -> bool {
             && (path_lower.ends_with("\\discord.exe") || path_lower.ends_with("\\update.exe")))
 }
 
+#[inline]
+fn is_media_capable_discord_path(discord_dir_lower: &str, path_lower: &str) -> bool {
+    path_lower.starts_with(discord_dir_lower)
+        && (path_lower.ends_with("\\discord.exe") || path_lower.ends_with("\\discord_media.exe"))
+}
+
+type FnRoInitialize = unsafe extern "system" fn(i32) -> i32;
+type FnWindowsCreateString = unsafe extern "system" fn(*const u16, u32, *mut *mut c_void) -> i32;
+type FnWindowsDeleteString = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnRoGetActivationFactory =
+    unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+type FnCreateWithPidForUser = unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    u32,
+    *mut *mut c_void,
+) -> i32;
+type FnCheckAccess = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
+
+struct WinRtCapApi {
+    ro_init: FnRoInitialize,
+    win_create_str: FnWindowsCreateString,
+    win_delete_str: FnWindowsDeleteString,
+    ro_get_factory: FnRoGetActivationFactory,
+}
+
+unsafe impl Send for WinRtCapApi {}
+unsafe impl Sync for WinRtCapApi {}
+
+static WINRT_CAP_API: OnceLock<Option<WinRtCapApi>> = OnceLock::new();
+
+const IID_APP_CAPABILITY_STATICS: GUID = GUID {
+    data1: 0x7C35_3E2A,
+    data2: 0x46EE,
+    data3: 0x44E5,
+    data4: [0xAF, 0x3D, 0x6A, 0xD3, 0xFC, 0x49, 0xBD, 0x22],
+};
+
+fn get_winrt_cap_api() -> Option<&'static WinRtCapApi> {
+    WINRT_CAP_API
+        .get_or_init(|| unsafe {
+            let dll = to_wide_str("combase.dll");
+            let module = LoadLibraryW(dll.as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            let ro_init = GetProcAddress(module, b"RoInitialize\0".as_ptr())?;
+            let win_create_str = GetProcAddress(module, b"WindowsCreateString\0".as_ptr())?;
+            let win_delete_str = GetProcAddress(module, b"WindowsDeleteString\0".as_ptr())?;
+            let ro_get_factory = GetProcAddress(module, b"RoGetActivationFactory\0".as_ptr())?;
+            Some(WinRtCapApi {
+                ro_init: std::mem::transmute(ro_init),
+                win_create_str: std::mem::transmute(win_create_str),
+                win_delete_str: std::mem::transmute(win_delete_str),
+                ro_get_factory: std::mem::transmute(ro_get_factory),
+            })
+        })
+        .as_ref()
+}
+
+unsafe fn com_release(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    let vtbl = *(obj as *const *const usize);
+    let release: FnRelease = std::mem::transmute(*vtbl.add(2));
+    release(obj);
+}
+
+fn check_process_capability(pid: u32, cap_name: &str) -> Option<CapStatus> {
+    let api = get_winrt_cap_api()?;
+    unsafe {
+        // RO_INIT_MULTITHREADED = 1; 兼容已按 STA/MTA 初始化的线程 (S_FALSE / RPC_E_CHANGED_MODE)
+        let hr_init = (api.ro_init)(1);
+        const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+        if hr_init < 0 && hr_init != RPC_E_CHANGED_MODE {
+            return None;
+        }
+
+        let cls_wide = to_wide_str("Windows.Security.Authorization.AppCapabilityAccess.AppCapability");
+        let cap_wide = to_wide_str(cap_name);
+        let mut cls_hstr: *mut c_void = ptr::null_mut();
+        let mut cap_hstr: *mut c_void = ptr::null_mut();
+
+        if (api.win_create_str)(cls_wide.as_ptr(), (cls_wide.len() - 1) as u32, &mut cls_hstr) < 0 {
+            return None;
+        }
+        if (api.win_create_str)(cap_wide.as_ptr(), (cap_wide.len() - 1) as u32, &mut cap_hstr) < 0 {
+            (api.win_delete_str)(cls_hstr);
+            return None;
+        }
+
+        let mut factory: *mut c_void = ptr::null_mut();
+        let hr_fac = (api.ro_get_factory)(cls_hstr, &IID_APP_CAPABILITY_STATICS, &mut factory);
+        if hr_fac < 0 || factory.is_null() {
+            (api.win_delete_str)(cap_hstr);
+            (api.win_delete_str)(cls_hstr);
+            return None;
+        }
+
+        let fac_vtbl = *(factory as *const *const usize);
+        let create_fn: FnCreateWithPidForUser = std::mem::transmute(*fac_vtbl.add(9));
+        let mut app_cap: *mut c_void = ptr::null_mut();
+        let hr_create = create_fn(factory, ptr::null_mut(), cap_hstr, pid, &mut app_cap);
+
+        let result = if hr_create >= 0 && !app_cap.is_null() {
+            let cap_vtbl = *(app_cap as *const *const usize);
+            let check_fn: FnCheckAccess = std::mem::transmute(*cap_vtbl.add(9));
+            let mut raw_status = -1i32;
+            let hr_chk = check_fn(app_cap, &mut raw_status);
+            com_release(app_cap);
+            if hr_chk >= 0 {
+                Some(match raw_status {
+                    0 => CapStatus::DeniedBySystem,
+                    1 => CapStatus::NotDeclared,
+                    2 => CapStatus::DeniedByUser,
+                    3 => CapStatus::UserPromptRequired,
+                    4 => CapStatus::Allowed,
+                    _ => CapStatus::Unknown,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        com_release(factory);
+        (api.win_delete_str)(cap_hstr);
+        (api.win_delete_str)(cls_hstr);
+        result
+    }
+}
+
 fn parse_version_segments(s: &str) -> Vec<u64> {
     s.split(|c: char| !c.is_ascii_digit())
         .filter(|part| !part.is_empty())
@@ -891,9 +1172,56 @@ fn find_owner_pid(protocol: u8, local_port: u16, is_ipv6: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        guid_eq, is_core_discord_path, is_proxied_discord_path, parse_guid, parse_version_segments,
-        DISCORD_PHOENIX_TRAY_GUID,
+        guid_eq, is_core_discord_path, is_media_capable_discord_path, is_proxied_discord_path,
+        parse_guid, parse_version_segments, CapStatus, PermissionReport, DISCORD_PHOENIX_TRAY_GUID,
     };
+
+    #[test]
+    fn media_capable_paths_and_permission_report_work() {
+        let dir = r"c:\users\demo\appdata\local\discord\";
+        assert!(is_media_capable_discord_path(
+            dir,
+            r"c:\users\demo\appdata\local\discord\phoenix-2.0.101321\discord.exe"
+        ));
+        assert!(is_media_capable_discord_path(
+            dir,
+            r"c:\users\demo\appdata\local\discord\phoenix-2.0.101321\discord_media.exe"
+        ));
+        assert!(!is_media_capable_discord_path(
+            dir,
+            r"c:\users\demo\appdata\local\discord\phoenix-2.0.101321\discord helper (crash handler).exe"
+        ));
+        assert!(!is_media_capable_discord_path(
+            dir,
+            r"c:\users\demo\appdata\local\discord\phoenix-2.0.101321\modules\discord_clips-0\discord_clips\discord_clips.exe"
+        ));
+        assert!(!is_media_capable_discord_path(
+            dir,
+            r"c:\users\demo\appdata\local\temp\updater_bootstrap.exe"
+        ));
+
+        let mut ok_rep = PermissionReport::empty();
+        ok_rep.record_mic(CapStatus::Allowed);
+        ok_rep.record_cam(CapStatus::Allowed);
+        assert_eq!(ok_rep.mic, CapStatus::Allowed);
+        assert_eq!(ok_rep.cam, CapStatus::Allowed);
+        assert!(ok_rep.is_all_allowed());
+        assert!(!ok_rep.has_issue());
+        assert!(!ok_rep.has_denied());
+
+        let mut warn_rep = PermissionReport::empty();
+        warn_rep.record_mic(CapStatus::UserPromptRequired);
+        warn_rep.record_cam(CapStatus::Allowed);
+        assert!(!warn_rep.is_all_allowed());
+        assert!(warn_rep.has_issue());
+        assert!(warn_rep.has_denied());
+
+        let mut denied_rep = PermissionReport::empty();
+        denied_rep.record_mic(CapStatus::Allowed);
+        denied_rep.record_cam(CapStatus::DeniedByUser);
+        assert!(denied_rep.has_denied());
+        assert!(denied_rep.has_issue());
+    }
 
     #[test]
     fn parse_guid_matches_phoenix_tray_guid() {
