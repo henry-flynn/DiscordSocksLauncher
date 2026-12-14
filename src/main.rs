@@ -10,11 +10,11 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
-use std::time::Duration;
-use windows_sys::Win32::Foundation::{GetLastError, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{GetLastError, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, CreateSolidBrush, SetBkColor, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HBRUSH,
@@ -25,24 +25,30 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowTextW, KillTimer, LoadCursorW, LoadIconW,
-    LoadImageW, MessageBoxW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
+    AdjustWindowRectEx, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowTextW, KillTimer, LoadCursorW, LoadIconW, LoadImageW, MessageBoxW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
     SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HICON, HMENU, IDC_ARROW, IMAGE_ICON,
-    LR_DEFAULTSIZE, LR_LOADFROMFILE, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE,
-    SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORDLG, WM_CTLCOLORSTATIC, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETFONT,
-    WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HICON, HMENU, IDC_ARROW, IDI_APPLICATION,
+    IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG,
+    MSGFLT_ALLOW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORDLG, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const SS_LEFT: u32 = 0x0000;
+const SS_CENTERIMAGE: u32 = 0x0200;
 const ES_CENTER: u32 = 0x0001;
 const ES_NUMBER: u32 = 0x2000;
 
+const WINDOW_TITLE: &str = concat!("Discord SOCKS5 透明代理启动器 v", env!("CARGO_PKG_VERSION"));
+const HEADER_TITLE: &str = concat!("Discord 透明代理引擎 v", env!("CARGO_PKG_VERSION"), " (WinDivert -> SOCKS5)");
+
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_STARTUP_ERR: u32 = WM_APP + 2;
+const WM_AUTO_HIDE: u32 = WM_APP + 3;
 const TIMER_WATCHDOG: usize = 1;
 const TIMER_UI: usize = 2;
 
@@ -55,14 +61,16 @@ const ID_MENU_SHOW: usize = 201;
 const ID_MENU_LAUNCH: usize = 202;
 const ID_MENU_EXIT: usize = 203;
 
-// 启动阶段状态: 0=等待v2rayN, 1=发现v2rayN等待2秒, 2=运行中
+// 启动阶段状态: 0=等待v2rayN, 1=发现v2rayN等待2秒, 2=正在启动Discord, 3=运行中
 static START_PHASE: AtomicU8 = AtomicU8::new(0);
 static SKIP_WAIT_FLAG: AtomicBool = AtomicBool::new(false);
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 struct AppState {
     config_path: PathBuf,
     proxy_addr: Arc<RwLock<SocketAddrV4>>,
     engine: Arc<ProxyEngine>,
+    app_icon_sm: HICON,
     bg_brush: HBRUSH,
     font_normal: HFONT,
     font_bold: HFONT,
@@ -75,6 +83,9 @@ struct AppState {
     zero_ticks: AtomicU8,
     wait_ticks: AtomicU8,
     visible: AtomicBool,
+    tray_added: AtomicBool,
+    auto_hide_completed: AtomicBool,
+    tray_tip: RwLock<String>,
 }
 
 unsafe impl Send for AppState {}
@@ -117,6 +128,25 @@ fn parse_port_input(raw: &str) -> Option<u16> {
     raw.trim().parse::<u16>().ok().filter(|&p| p > 0)
 }
 
+fn load_ico_from_path(path: &Path) -> HICON {
+    let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let h = unsafe {
+        LoadImageW(
+            ptr::null_mut(),
+            w.as_ptr(),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_LOADFROMFILE | LR_DEFAULTSIZE,
+        )
+    };
+    if !h.is_null() {
+        h as HICON
+    } else {
+        ptr::null_mut()
+    }
+}
+
 fn load_app_icon(h_inst: HMODULE) -> HICON {
     // 1. 优先读取编译期嵌入 EXE 资源的图标 (ID = 1)
     let embedded = unsafe { LoadIconW(h_inst, 1 as *const u16) };
@@ -124,27 +154,40 @@ fn load_app_icon(h_inst: HMODULE) -> HICON {
         return embedded;
     }
 
-    // 2. 回退读取本地 Discord 目录的 app.ico
+    // 2. 回退读取本地 Discord 根目录或 phoenix-* / app-* 目录的 app.ico
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let ico_path = PathBuf::from(local_app).join("Discord").join("app.ico");
-        if ico_path.exists() {
-            let w: Vec<u16> = ico_path.as_os_str().encode_wide().chain(Some(0)).collect();
-            let h = unsafe {
-                LoadImageW(
-                    ptr::null_mut(),
-                    w.as_ptr(),
-                    IMAGE_ICON,
-                    0,
-                    0,
-                    LR_LOADFROMFILE | LR_DEFAULTSIZE,
-                )
-            };
-            if !h.is_null() {
-                return h as HICON;
+        let discord_root = PathBuf::from(local_app).join("Discord");
+        let root_ico = discord_root.join("app.ico");
+        if root_ico.exists() {
+            let icon = load_ico_from_path(&root_ico);
+            if !icon.is_null() {
+                return icon;
+            }
+        }
+        if let Some(ico_path) = ProxyEngine::find_latest_versioned_file(&discord_root, "phoenix-", "app.ico")
+            .or_else(|| ProxyEngine::find_latest_versioned_file(&discord_root, "app-", "app.ico"))
+        {
+            let icon = load_ico_from_path(&ico_path);
+            if !icon.is_null() {
+                return icon;
             }
         }
     }
-    ptr::null_mut()
+
+    // 3. 系统默认应用图标兜底，防止出现空图标句柄
+    unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) }
+}
+
+fn load_small_app_icon(h_inst: HMODULE, fallback: HICON) -> HICON {
+    unsafe {
+        let cx = GetSystemMetrics(SM_CXSMICON);
+        let cy = GetSystemMetrics(SM_CYSMICON);
+        let h = LoadImageW(h_inst, 1 as *const u16, IMAGE_ICON, cx, cy, 0);
+        if !h.is_null() {
+            return h as HICON;
+        }
+    }
+    fallback
 }
 
 fn main() {
@@ -162,6 +205,9 @@ fn main() {
         }
     };
 
+    let h_inst = unsafe { GetModuleHandleW(ptr::null()) };
+    let app_icon = load_app_icon(h_inst);
+    let app_icon_sm = load_small_app_icon(h_inst, app_icon);
     let bg_brush = unsafe { CreateSolidBrush(0x00221F1E) }; // RGB(30, 31, 34)
     let font_face = to_wide("Segoe UI");
     let font_normal = unsafe {
@@ -183,6 +229,7 @@ fn main() {
         config_path,
         proxy_addr,
         engine,
+        app_icon_sm,
         bg_brush,
         font_normal,
         font_bold,
@@ -195,12 +242,13 @@ fn main() {
         zero_ticks: AtomicU8::new(0),
         wait_ticks: AtomicU8::new(0),
         visible: AtomicBool::new(false),
+        tray_added: AtomicBool::new(false),
+        auto_hide_completed: AtomicBool::new(false),
+        tray_tip: RwLock::new(WINDOW_TITLE.to_string()),
     });
 
     unsafe {
-        let h_inst = GetModuleHandleW(ptr::null());
         let cls_name = to_wide("DiscordSocksLauncherWnd");
-        let icon = load_app_icon(h_inst);
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -209,25 +257,34 @@ fn main() {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: h_inst,
-            hIcon: icon,
+            hIcon: app_icon,
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
             hbrBackground: bg_brush,
             lpszMenuName: ptr::null(),
             lpszClassName: cls_name.as_ptr(),
-            hIconSm: icon,
+            hIconSm: app_icon_sm,
         };
         RegisterClassExW(&wc);
 
-        let title = to_wide("Discord SOCKS5 透明代理启动器");
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 448,
+            bottom: 244,
+        };
+        AdjustWindowRectEx(&mut rect, style, 0, 0);
+
+        let title = to_wide(WINDOW_TITLE);
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            426,
-            282,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
             ptr::null_mut(),
             ptr::null_mut(),
             h_inst,
@@ -239,8 +296,8 @@ fn main() {
             return;
         }
 
-        // 启动时保持隐藏，直接驻留托盘
-        ShowWindow(hwnd, SW_HIDE);
+        // 启动时先展示状态面板，待 Discord 托盘图标就绪后自动隐藏到托盘
+        show_window(hwnd);
         UpdateWindow(hwnd);
 
         let hwnd_raw = hwnd as usize;
@@ -280,9 +337,42 @@ fn startup_coordinator(hwnd: HWND) {
     match app.engine.start() {
         Ok(()) => {
             START_PHASE.store(2, Ordering::Release);
+            update_tray_tip(hwnd, "正在启动 Discord...");
+            app.engine.launch_discord();
+
+            let start_wait = Instant::now();
+            while start_wait.elapsed() < Duration::from_secs(20) {
+                if app.auto_hide_completed.load(Ordering::Acquire) {
+                    break;
+                }
+                let tray_ready = app.engine.is_discord_tray_ready();
+                let hide_done = app.engine.initial_hide_done.load(Ordering::Acquire);
+                if tray_ready && hide_done {
+                    thread::sleep(Duration::from_millis(200));
+                    break;
+                }
+                // 仅非 Phoenix（旧版 Electron 无固定 IconGuid）才走 4 秒 + 流量兜底
+                if !app.engine.launched_phoenix.load(Ordering::Acquire)
+                    && start_wait.elapsed() >= Duration::from_secs(4)
+                    && hide_done
+                    && app.engine.relay.rx_bytes.load(Ordering::Relaxed) > 0
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+
+            START_PHASE.store(3, Ordering::Release);
             let proxy = app.engine.relay.current_proxy();
             update_tray_tip(hwnd, &format!("Discord 代理运行中 ({proxy})"));
-            app.engine.launch_discord();
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd,
+                    WM_AUTO_HIDE,
+                    0,
+                    0,
+                );
+            }
         }
         Err(err) => {
             let leaked: &'static str = Box::leak(err.into_boxed_str());
@@ -301,6 +391,12 @@ fn startup_coordinator(hwnd: HWND) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
+            let wm_tb = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
+            if wm_tb != 0 {
+                WM_TASKBAR_CREATED.store(wm_tb, Ordering::Release);
+                // 提权窗口必须显式放行 Medium IL 的 TaskbarCreated 广播
+                ChangeWindowMessageFilterEx(hwnd, wm_tb, MSGFLT_ALLOW, ptr::null_mut());
+            }
             build_ui(hwnd);
             add_tray_icon(hwnd);
             SetTimer(hwnd, TIMER_WATCHDOG, 2000, None);
@@ -314,6 +410,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             shutdown_app(hwnd);
             0
         }
+        WM_AUTO_HIDE => {
+            let app = APP.get().unwrap();
+            if !app.auto_hide_completed.swap(true, Ordering::AcqRel)
+                && app.visible.load(Ordering::Acquire)
+            {
+                hide_window(hwnd);
+            }
+            0
+        }
         WM_CTLCOLORSTATIC | WM_CTLCOLORDLG => {
             let app = APP.get().unwrap();
             let hdc = wparam as HDC;
@@ -324,7 +429,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TIMER => {
             let app = APP.get().unwrap();
             if wparam == TIMER_WATCHDOG {
-                if START_PHASE.load(Ordering::Acquire) == 2 {
+                if !app.tray_added.load(Ordering::Acquire) {
+                    add_tray_icon(hwnd);
+                }
+                if START_PHASE.load(Ordering::Acquire) >= 2 {
                     let procs = app.engine.count_active_discord_processes();
                     if procs > 0 {
                         app.discord_seen.store(true, Ordering::Release);
@@ -368,7 +476,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 ID_BTN_LAUNCH | ID_MENU_LAUNCH => {
                     SKIP_WAIT_FLAG.store(true, Ordering::Release);
-                    if START_PHASE.load(Ordering::Acquire) == 2 {
+                    if START_PHASE.load(Ordering::Acquire) >= 2 {
                         app.engine.launch_discord();
                     }
                 }
@@ -401,7 +509,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             PostQuitMessage(0);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            let wm_tb = WM_TASKBAR_CREATED.load(Ordering::Acquire);
+            if wm_tb != 0 && msg == wm_tb {
+                if let Some(app) = APP.get() {
+                    app.tray_added.store(false, Ordering::Release);
+                }
+                add_tray_icon(hwnd);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 
@@ -413,80 +531,74 @@ unsafe fn build_ui(hwnd: HWND) {
     let btn_cls = to_wide("BUTTON");
 
     let h_title = CreateWindowExW(
-        0, static_cls.as_ptr(), to_wide("Discord 透明代理引擎 (WinDivert -> SOCKS5)").as_ptr(),
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 14, 380, 22, hwnd, ptr::null_mut(), h_inst, ptr::null(),
+        0, static_cls.as_ptr(), to_wide(HEADER_TITLE).as_ptr(),
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 14, 412, 22, hwnd, ptr::null_mut(), h_inst, ptr::null(),
     );
     SendMessageW(h_title, WM_SETFONT, app.font_bold as usize, 1);
 
     let h_status = CreateWindowExW(
         0, static_cls.as_ptr(), to_wide("状态: 正在检测代理进程...").as_ptr(),
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 44, 380, 20, hwnd, ptr::null_mut(), h_inst, ptr::null(),
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 44, 412, 20, hwnd, ptr::null_mut(), h_inst, ptr::null(),
     );
     SendMessageW(h_status, WM_SETFONT, app.font_normal as usize, 1);
 
     let h_lbl_proxy = CreateWindowExW(
-        0, static_cls.as_ptr(), to_wide("本地代理端口:").as_ptr(),
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 76, 86, 22, hwnd, ptr::null_mut(), h_inst, ptr::null(),
+        0, static_cls.as_ptr(), to_wide("本地代理端口: 127.0.0.1 :").as_ptr(),
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE, 18, 73, 186, 24, hwnd, ptr::null_mut(), h_inst, ptr::null(),
     );
     SendMessageW(h_lbl_proxy, WM_SETFONT, app.font_normal as usize, 1);
-
-    let h_lbl_host = CreateWindowExW(
-        0, static_cls.as_ptr(), to_wide("127.0.0.1 :").as_ptr(),
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 108, 76, 68, 22, hwnd, ptr::null_mut(), h_inst, ptr::null(),
-    );
-    SendMessageW(h_lbl_host, WM_SETFONT, app.font_normal as usize, 1);
 
     let cur_port = app.engine.relay.current_proxy().port().to_string();
     let h_edit = CreateWindowExW(
         0, edit_cls.as_ptr(), to_wide(&cur_port).as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_NUMBER | ES_CENTER,
-        178, 73, 76, 24, hwnd, ID_EDIT_PORT as HMENU, h_inst, ptr::null(),
+        208, 73, 76, 24, hwnd, ID_EDIT_PORT as HMENU, h_inst, ptr::null(),
     );
     SendMessageW(h_edit, WM_SETFONT, app.font_normal as usize, 1);
 
     let h_btn_save = CreateWindowExW(
         0, btn_cls.as_ptr(), to_wide("保存端口并应用").as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_DEFPUSHBUTTON as u32),
-        266, 72, 129, 26, hwnd, ID_BTN_SAVE as HMENU, h_inst, ptr::null(),
+        294, 72, 136, 26, hwnd, ID_BTN_SAVE as HMENU, h_inst, ptr::null(),
     );
     SendMessageW(h_btn_save, WM_SETFONT, app.font_normal as usize, 1);
 
     let h_procs = CreateWindowExW(
         0, static_cls.as_ptr(), to_wide("活跃 Discord 进程: 检测中...").as_ptr(),
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 110, 380, 20, hwnd, ptr::null_mut(), h_inst, ptr::null(),
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 110, 412, 20, hwnd, ptr::null_mut(), h_inst, ptr::null(),
     );
     SendMessageW(h_procs, WM_SETFONT, app.font_normal as usize, 1);
 
     let h_tunnels = CreateWindowExW(
         0, static_cls.as_ptr(), to_wide("活跃隧道: TCP 0 | UDP 0").as_ptr(),
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 136, 380, 20, hwnd, ptr::null_mut(), h_inst, ptr::null(),
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 136, 412, 20, hwnd, ptr::null_mut(), h_inst, ptr::null(),
     );
     SendMessageW(h_tunnels, WM_SETFONT, app.font_normal as usize, 1);
 
     let h_traffic = CreateWindowExW(
         0, static_cls.as_ptr(), to_wide("累计转发: 上传 0 KB | 下载 0 KB").as_ptr(),
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 162, 380, 20, hwnd, ptr::null_mut(), h_inst, ptr::null(),
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 162, 412, 20, hwnd, ptr::null_mut(), h_inst, ptr::null(),
     );
     SendMessageW(h_traffic, WM_SETFONT, app.font_normal as usize, 1);
 
     let h_btn_launch = CreateWindowExW(
-        0, btn_cls.as_ptr(), to_wide("跳过等待/拉起").as_ptr(),
+        0, btn_cls.as_ptr(), to_wide("跳过等待/启动").as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        18, 198, 104, 30, hwnd, ID_BTN_LAUNCH as HMENU, h_inst, ptr::null(),
+        18, 198, 114, 30, hwnd, ID_BTN_LAUNCH as HMENU, h_inst, ptr::null(),
     );
     SendMessageW(h_btn_launch, WM_SETFONT, app.font_normal as usize, 1);
 
     let h_btn_hide = CreateWindowExW(
         0, btn_cls.as_ptr(), to_wide("隐藏到托盘").as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        130, 198, 92, 30, hwnd, ID_BTN_HIDE as HMENU, h_inst, ptr::null(),
+        142, 198, 98, 30, hwnd, ID_BTN_HIDE as HMENU, h_inst, ptr::null(),
     );
     SendMessageW(h_btn_hide, WM_SETFONT, app.font_normal as usize, 1);
 
     let h_btn_exit = CreateWindowExW(
         0, btn_cls.as_ptr(), to_wide("退出 Discord 并卸载驱动").as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        230, 198, 168, 30, hwnd, ID_BTN_EXIT as HMENU, h_inst, ptr::null(),
+        250, 198, 180, 30, hwnd, ID_BTN_EXIT as HMENU, h_inst, ptr::null(),
     );
     SendMessageW(h_btn_exit, WM_SETFONT, app.font_normal as usize, 1);
 
@@ -507,6 +619,7 @@ unsafe fn refresh_ui_labels() {
     let status_text = match START_PHASE.load(Ordering::Acquire) {
         0 => "状态: 等待代理进程 (v2rayN / xray) 启动...".to_string(),
         1 => "状态: 已发现代理进程，等待 2 秒初始化...".to_string(),
+        2 => "状态: 正在启动 Discord...".to_string(),
         _ => format!("状态: 驱动已挂载 (本地 NAT 端口: {})", app.engine.relay.local_tcp_port),
     };
     set_text(app.h_status, &status_text);
@@ -545,49 +658,69 @@ unsafe fn show_window(hwnd: HWND) {
     ShowWindow(hwnd, SW_RESTORE);
     SetForegroundWindow(hwnd);
     refresh_ui_labels();
-    SetTimer(hwnd, TIMER_UI, 1000, None);
+    SetTimer(hwnd, TIMER_UI, 500, None);
 }
 
 unsafe fn hide_window(hwnd: HWND) {
     let app = APP.get().unwrap();
+    app.auto_hide_completed.store(true, Ordering::Release);
     app.visible.store(false, Ordering::Release);
     KillTimer(hwnd, TIMER_UI);
     ShowWindow(hwnd, SW_HIDE);
 }
 
-unsafe fn add_tray_icon(hwnd: HWND) {
-    let h_inst = GetModuleHandleW(ptr::null());
+fn fill_tray_tip(nid: &mut NOTIFYICONDATAW, text: &str) {
+    let tip = to_wide(text);
+    let max_chars = nid.szTip.len().saturating_sub(1);
+    let copy_len = tip.len().saturating_sub(1).min(max_chars);
+    nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+    nid.szTip[copy_len] = 0;
+}
+
+unsafe fn add_tray_icon(hwnd: HWND) -> bool {
+    let app = APP.get().unwrap();
+    let tip_text = app.tray_tip.read().unwrap().clone();
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = load_app_icon(h_inst);
-    let tip = to_wide("Discord SOCKS5 透明代理启动器");
-    let copy_len = tip.len().min(nid.szTip.len());
-    nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
-    Shell_NotifyIconW(NIM_ADD, &nid);
+    nid.hIcon = app.app_icon_sm;
+    fill_tray_tip(&mut nid, &tip_text);
+    let ok = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+    app.tray_added.store(ok, Ordering::Release);
+    ok
 }
 
 fn update_tray_tip(hwnd: HWND, tip_text: &str) {
+    let Some(app) = APP.get() else {
+        return;
+    };
+    *app.tray_tip.write().unwrap() = tip_text.to_string();
+
     unsafe {
+        if !app.tray_added.load(Ordering::Acquire) {
+            add_tray_icon(hwnd);
+            return;
+        }
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
         nid.uID = 1;
         nid.uFlags = NIF_TIP;
-        let tip = to_wide(tip_text);
-        let copy_len = tip.len().min(nid.szTip.len());
-        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+        fill_tray_tip(&mut nid, tip_text);
+        if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+            app.tray_added.store(false, Ordering::Release);
+            add_tray_icon(hwnd);
+        }
     }
 }
 
 unsafe fn show_tray_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_MENU_SHOW, to_wide("显示状态面板").as_ptr());
-    AppendMenuW(menu, MF_STRING, ID_MENU_LAUNCH, to_wide("跳过等待 / 拉起 Discord").as_ptr());
+    AppendMenuW(menu, MF_STRING, ID_MENU_LAUNCH, to_wide("跳过等待 / 启动 Discord").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, ID_MENU_EXIT, to_wide("退出 Discord 并卸载驱动").as_ptr());
 

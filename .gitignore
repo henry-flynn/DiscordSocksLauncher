@@ -6,7 +6,8 @@
 config.ini
 *.bak
 
-# 二进制可执行文件与第三方 WinDivert 驱动（建议通过 Release 打包分发）
+# 二进制可执行文件、图标与第三方 WinDivert 驱动（建议通过 Release 打包分发）
 *.exe
 *.dll
 *.sys
+app.ico

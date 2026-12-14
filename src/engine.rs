@@ -5,33 +5,53 @@ use crate::windivert::{
 };
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddrV4;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
+use std::time::{Duration, Instant};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, MAX_PATH};
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, MAX_PATH, RECT};
 use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, GetExtendedUdpTable};
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_READ, REG_SZ,
+};
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
     CREATE_NEW_PROCESS_GROUP, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_TERMINATE, STARTUPINFOW,
+};
+use windows_sys::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowRect,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, GW_OWNER, HWND_BOTTOM, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, WM_NCACTIVATE,
+};
+
+const DISCORD_PHOENIX_TRAY_GUID: GUID = GUID {
+    data1: 0x699E_423D,
+    data2: 0x73DA,
+    data3: 0x42BA,
+    data4: [0xB9, 0x4E, 0x88, 0x1F, 0xF8, 0x67, 0x24, 0x67],
 };
 
 pub struct ProxyEngine {
     wd: Arc<WinDivertApi>,
     pub relay: Arc<Socks5Relay>,
     discord_dir_lower: String,
-    discord_exe_path: PathBuf,
     pid_cache: RwLock<HashMap<u32, bool>>,
     port_owner_cache: RwLock<HashMap<u32, bool>>,
     flow_handle: AtomicUsize,
     net_handle: AtomicUsize,
     pub running: AtomicBool,
+    pub initial_hide_done: AtomicBool,
+    pub launched_phoenix: AtomicBool,
 }
 
 impl ProxyEngine {
@@ -49,18 +69,18 @@ impl ProxyEngine {
         if !dir_str.ends_with('\\') {
             dir_str.push('\\');
         }
-        let discord_exe_path = discord_dir.join("Discord.exe");
 
         Ok(Arc::new(Self {
             wd,
             relay,
             discord_dir_lower: dir_str,
-            discord_exe_path,
             pid_cache: RwLock::new(HashMap::with_capacity(128)),
             port_owner_cache: RwLock::new(HashMap::with_capacity(256)),
             flow_handle: AtomicUsize::new(0),
             net_handle: AtomicUsize::new(0),
             running: AtomicBool::new(false),
+            initial_hide_done: AtomicBool::new(true),
+            launched_phoenix: AtomicBool::new(false),
         }))
     }
 
@@ -163,32 +183,62 @@ impl ProxyEngine {
         self.pid_cache.write().unwrap().clear();
     }
 
-    pub fn launch_discord(&self) {
+    pub fn launch_discord(self: &Arc<Self>) {
         let Ok(local_app) = std::env::var("LOCALAPPDATA") else {
             return;
         };
-        let discord_root = std::path::PathBuf::from(local_app).join("Discord");
+        let discord_root = PathBuf::from(local_app).join("Discord");
+        let root_discord_exe = discord_root.join("Discord.exe");
         let update_exe = discord_root.join("Update.exe");
 
-        let (cmd_line, work_dir) = if update_exe.exists() {
+        let (cmd_line, work_dir, use_hide_watcher) = if let Some(phoenix_exe) =
+            Self::find_latest_versioned_file(&discord_root, "phoenix-", "Discord.exe")
+        {
+            let dir = phoenix_exe.parent().unwrap_or(&discord_root).to_path_buf();
+            // 新版 Phoenix 使用 --start-minimized 会残留无内容透明外壳，改为正常启动后自动隐藏主窗口
+            (format!("\"{}\"", phoenix_exe.display()), dir, true)
+        } else if root_discord_exe.exists() {
+            (
+                format!("\"{}\"", root_discord_exe.display()),
+                discord_root,
+                true,
+            )
+        } else if update_exe.exists() {
             (
                 format!(
                     "\"{}\" --processStart Discord.exe --process-start-args \"--start-minimized\"",
                     update_exe.display()
                 ),
                 discord_root,
+                false,
             )
-        } else if let Some(latest_exe) = Self::find_latest_discord_exe(&discord_root) {
+        } else if let Some(latest_exe) =
+            Self::find_latest_versioned_file(&discord_root, "app-", "Discord.exe")
+        {
             let dir = latest_exe.parent().unwrap_or(&discord_root).to_path_buf();
-            (format!("\"{}\" --start-minimized", latest_exe.display()), dir)
+            (format!("\"{}\" --start-minimized", latest_exe.display()), dir, false)
         } else {
             return;
+        };
+
+        self.launched_phoenix.store(use_hide_watcher, Ordering::Release);
+
+        let (existing_hwnds, prev_fg): (HashSet<isize>, isize) = if use_hide_watcher {
+            let existing = self
+                .collect_visible_discord_windows()
+                .into_iter()
+                .map(|(h, _, _)| h as isize)
+                .collect();
+            let fg = unsafe { GetForegroundWindow() } as isize;
+            (existing, fg)
+        } else {
+            (HashSet::new(), 0)
         };
 
         let mut cmd_wide: Vec<u16> = cmd_line.encode_utf16().chain(Some(0)).collect();
         let dir_wide: Vec<u16> = work_dir.to_string_lossy().encode_utf16().chain(Some(0)).collect();
 
-        unsafe {
+        let launched = unsafe {
             let mut si: STARTUPINFOW = std::mem::zeroed();
             si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
@@ -208,23 +258,205 @@ impl ProxyEngine {
             if ok != 0 {
                 CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);
+                true
+            } else {
+                false
             }
+        };
+
+        if launched && use_hide_watcher {
+            self.initial_hide_done.store(false, Ordering::Release);
+            let engine = self.clone();
+            if thread::Builder::new()
+                .name("discord-hide-watcher".into())
+                .spawn(move || {
+                    engine.watch_and_hide_initial_windows(existing_hwnds, prev_fg);
+                })
+                .is_err()
+            {
+                self.initial_hide_done.store(true, Ordering::Release);
+            }
+        } else {
+            self.initial_hide_done.store(true, Ordering::Release);
         }
     }
 
-    fn find_latest_discord_exe(discord_root: &std::path::Path) -> Option<std::path::PathBuf> {
-        let mut apps: Vec<std::path::PathBuf> = std::fs::read_dir(discord_root)
+    fn watch_and_hide_initial_windows(&self, existing_hwnds: HashSet<isize>, prev_fg_raw: isize) {
+        struct DoneGuard<'a>(&'a AtomicBool);
+        impl Drop for DoneGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _done = DoneGuard(&self.initial_hide_done);
+
+        let prev_fg = prev_fg_raw as HWND;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut hidden_hwnds = HashSet::new();
+
+        while self.running.load(Ordering::Acquire) && Instant::now() < deadline {
+            for (hwnd, w, h) in self.collect_visible_discord_windows() {
+                let key = hwnd as isize;
+                if w < 150 || h < 150 || existing_hwnds.contains(&key) || hidden_hwnds.contains(&key) {
+                    continue;
+                }
+                unsafe {
+                    hide_window_cleanly(hwnd, prev_fg);
+                }
+                hidden_hwnds.insert(key);
+                if w >= 500 && h >= 350 {
+                    // 短暂二次复查，防止 Phoenix 初始化末尾再次 ShowWindow 导致边框残留
+                    for _ in 0..6 {
+                        if !self.running.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                        unsafe {
+                            if IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 {
+                                hide_window_cleanly(hwnd, prev_fg);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub fn is_discord_tray_ready(&self) -> bool {
+        for guid in self.collect_discord_tray_guids() {
+            let id = NOTIFYICONIDENTIFIER {
+                cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                hWnd: ptr::null_mut(),
+                uID: 0,
+                guidItem: guid,
+            };
+            let mut rect: RECT = unsafe { std::mem::zeroed() };
+            let hr = unsafe { Shell_NotifyIconGetRect(&id, &mut rect) };
+            if hr >= 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn collect_discord_tray_guids(&self) -> Vec<GUID> {
+        let mut guids = vec![DISCORD_PHOENIX_TRAY_GUID];
+        let subkey = to_wide_str("Control Panel\\NotifyIconSettings");
+        let mut root_key: HKEY = ptr::null_mut();
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut root_key) } != 0 {
+            return guids;
+        }
+
+        let val_exe = to_wide_str("ExecutablePath");
+        let val_guid = to_wide_str("IconGuid");
+        let mut index = 0u32;
+        loop {
+            let mut name_buf = [0u16; 128];
+            let mut name_len = name_buf.len() as u32;
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    root_key,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                break;
+            }
+            index += 1;
+
+            let mut item_key: HKEY = ptr::null_mut();
+            if unsafe { RegOpenKeyExW(root_key, name_buf.as_ptr(), 0, KEY_READ, &mut item_key) } == 0 {
+                if let Some(exe_path) = read_reg_sz(item_key, &val_exe) {
+                    let lower = exe_path.to_ascii_lowercase();
+                    if lower.starts_with(&self.discord_dir_lower) || lower.contains("\\discord\\") {
+                        if let Some(guid_str) = read_reg_sz(item_key, &val_guid) {
+                            if let Some(g) = parse_guid(&guid_str) {
+                                if !guids.iter().any(|existing| guid_eq(existing, &g)) {
+                                    guids.push(g);
+                                }
+                            }
+                        }
+                    }
+                }
+                unsafe {
+                    RegCloseKey(item_key);
+                }
+            }
+        }
+        unsafe {
+            RegCloseKey(root_key);
+        }
+        guids
+    }
+
+    fn collect_visible_discord_windows(&self) -> Vec<(HWND, i32, i32)> {
+        struct EnumCtx<'a> {
+            engine: &'a ProxyEngine,
+            results: Vec<(HWND, i32, i32)>,
+        }
+
+        unsafe extern "system" fn enum_discord_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd) == 0 || !GetWindow(hwnd, GW_OWNER).is_null() {
+                return 1;
+            }
+            let ctx = &mut *(lparam as *mut EnumCtx<'_>);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid <= 4 || !ctx.engine.is_discord_pid(pid) {
+                return 1;
+            }
+            let is_core = get_process_path_lower(pid)
+                .is_some_and(|p| is_core_discord_path(&ctx.engine.discord_dir_lower, &p));
+            if !is_core {
+                return 1;
+            }
+            let mut rect: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut rect) != 0 {
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                ctx.results.push((hwnd, w, h));
+            }
+            1
+        }
+
+        let mut ctx = EnumCtx {
+            engine: self,
+            results: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(Some(enum_discord_windows_proc), &mut ctx as *mut _ as LPARAM);
+        }
+        ctx.results
+    }
+
+    pub fn find_latest_versioned_file(
+        discord_root: &Path,
+        prefix: &str,
+        file_name: &str,
+    ) -> Option<PathBuf> {
+        let prefix_lower = prefix.to_ascii_lowercase();
+        std::fs::read_dir(discord_root)
             .ok()?
             .filter_map(|e| e.ok().map(|d| d.path()))
-            .filter(|p| {
-                p.is_dir()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|s| s.starts_with("app-"))
+            .filter(|p| p.is_dir())
+            .filter_map(|dir| {
+                let name = dir.file_name()?.to_str()?;
+                let name_lower = name.to_ascii_lowercase();
+                let suffix = name_lower.strip_prefix(&prefix_lower)?;
+                let ver = parse_version_segments(suffix);
+                let target = dir.join(file_name);
+                target.exists().then(|| (ver, name_lower, target))
             })
-            .collect();
-        apps.sort();
-        apps.pop().map(|d| d.join("Discord.exe")).filter(|p| p.exists())
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+            .map(|(_, _, target)| target)
     }
 
     pub fn is_proxy_process_running() -> bool {
@@ -280,7 +512,11 @@ impl ProxyEngine {
             }
             alive.insert(pid);
             if self.is_discord_pid(pid) {
-                discord_count += 1;
+                if let Some(path) = get_process_path_lower(pid) {
+                    if is_core_discord_path(&self.discord_dir_lower, &path) {
+                        discord_count += 1;
+                    }
+                }
             }
         }
 
@@ -296,7 +532,7 @@ impl ProxyEngine {
             return cached;
         }
         if let Some(path) = get_process_path_lower(pid) {
-            let is_discord = path.starts_with(&self.discord_dir_lower);
+            let is_discord = is_proxied_discord_path(&self.discord_dir_lower, &path);
             self.pid_cache.write().unwrap().insert(pid, is_discord);
             is_discord
         } else {
@@ -449,6 +685,135 @@ impl ProxyEngine {
     }
 }
 
+unsafe fn hide_window_cleanly(hwnd: HWND, prev_fg: HWND) {
+    // 1. 通知非客户区失活，去掉 Windows 11 紫色激活边框
+    let _ = SendMessageTimeoutW(
+        hwnd,
+        WM_NCACTIVATE,
+        0,
+        0,
+        SMTO_ABORTIFHUNG,
+        200,
+        ptr::null_mut(),
+    );
+    // 2. 压至 Z 序底部并强制 DWM 重算非客户区框架与阴影，同时隐藏（不置最小化标志，确保托盘单击可直接恢复）
+    SetWindowPos(
+        hwnd,
+        HWND_BOTTOM,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_HIDEWINDOW,
+    );
+    ShowWindow(hwnd, SW_HIDE);
+
+    // 3. 将前台焦点切回原激活窗口（或桌面 Shell），触发 DWM 立刻销毁残留边框/阴影
+    let target_fg = if !prev_fg.is_null()
+        && prev_fg != hwnd
+        && IsWindow(prev_fg) != 0
+        && IsWindowVisible(prev_fg) != 0
+    {
+        prev_fg
+    } else {
+        GetShellWindow()
+    };
+    if !target_fg.is_null() && target_fg != hwnd {
+        SetForegroundWindow(target_fg);
+    }
+}
+
+fn to_wide_str(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn read_reg_sz(hkey: HKEY, value_name: &[u16]) -> Option<String> {
+    let mut ty = 0u32;
+    let mut bytes = [0u8; 520];
+    let mut len = bytes.len() as u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            ptr::null_mut(),
+            &mut ty,
+            bytes.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    if rc != 0 || ty != REG_SZ || len < 2 {
+        return None;
+    }
+    let wide_len = (len as usize / 2).min(bytes.len() / 2);
+    let mut wide = Vec::with_capacity(wide_len);
+    for i in 0..wide_len {
+        let code = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+        if code == 0 {
+            break;
+        }
+        wide.push(code);
+    }
+    Some(String::from_utf16_lossy(&wide))
+}
+
+fn parse_guid(s: &str) -> Option<GUID> {
+    let trimmed = s.trim().trim_start_matches('{').trim_end_matches('}');
+    let mut parts = trimmed.split('-');
+    let p1 = parts.next()?;
+    let p2 = parts.next()?;
+    let p3 = parts.next()?;
+    let p4 = parts.next()?;
+    let p5 = parts.next()?;
+    if parts.next().is_some()
+        || p1.len() != 8
+        || p2.len() != 4
+        || p3.len() != 4
+        || p4.len() != 4
+        || p5.len() != 12
+    {
+        return None;
+    }
+    let data1 = u32::from_str_radix(p1, 16).ok()?;
+    let data2 = u16::from_str_radix(p2, 16).ok()?;
+    let data3 = u16::from_str_radix(p3, 16).ok()?;
+    let mut data4 = [0u8; 8];
+    data4[0] = u8::from_str_radix(&p4[0..2], 16).ok()?;
+    data4[1] = u8::from_str_radix(&p4[2..4], 16).ok()?;
+    for i in 0..6 {
+        data4[2 + i] = u8::from_str_radix(&p5[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(GUID {
+        data1,
+        data2,
+        data3,
+        data4,
+    })
+}
+
+#[inline]
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+#[inline]
+fn is_proxied_discord_path(discord_dir_lower: &str, path_lower: &str) -> bool {
+    path_lower.starts_with(discord_dir_lower) || path_lower.ends_with("\\updater_bootstrap.exe")
+}
+
+#[inline]
+fn is_core_discord_path(discord_dir_lower: &str, path_lower: &str) -> bool {
+    path_lower.ends_with("\\updater_bootstrap.exe")
+        || (path_lower.starts_with(discord_dir_lower)
+            && (path_lower.ends_with("\\discord.exe") || path_lower.ends_with("\\update.exe")))
+}
+
+fn parse_version_segments(s: &str) -> Vec<u64> {
+    s.split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect()
+}
+
 #[inline]
 fn is_private_or_loopback(ip_net_order: u32) -> bool {
     let b = ip_net_order.to_ne_bytes();
@@ -521,4 +886,65 @@ fn find_owner_pid(protocol: u8, local_port: u16, is_ipv6: bool) -> u32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        guid_eq, is_core_discord_path, is_proxied_discord_path, parse_guid, parse_version_segments,
+        DISCORD_PHOENIX_TRAY_GUID,
+    };
+
+    #[test]
+    fn parse_guid_matches_phoenix_tray_guid() {
+        let parsed = parse_guid("{699E423D-73DA-42BA-B94E-881FF8672467}").unwrap();
+        assert!(guid_eq(&parsed, &DISCORD_PHOENIX_TRAY_GUID));
+        assert!(parse_guid("not-a-guid").is_none());
+    }
+
+    #[test]
+    fn version_segments_compare_numerically() {
+        assert!(parse_version_segments("2.0.101321") > parse_version_segments("2.0.99999"));
+        assert!(parse_version_segments("1.0.9010") > parse_version_segments("1.0.9009"));
+    }
+
+    #[test]
+    fn proxied_and_core_paths_match_phoenix_and_legacy() {
+        let dir = r"c:\users\demo\appdata\local\discord\";
+
+        assert!(is_proxied_discord_path(
+            dir,
+            r"c:\users\demo\appdata\local\discord\phoenix-2.0.101321\discord.exe"
+        ));
+        assert!(is_proxied_discord_path(
+            dir,
+            r"c:\users\demo\appdata\local\discord\phoenix-2.0.101321\discord_media.exe"
+        ));
+        assert!(is_proxied_discord_path(
+            dir,
+            r"c:\users\demo\appdata\local\temp\updater_bootstrap.exe"
+        ));
+        assert!(!is_proxied_discord_path(dir, r"c:\windows\system32\svchost.exe"));
+
+        assert!(is_core_discord_path(
+            dir,
+            r"c:\users\demo\appdata\local\discord\phoenix-2.0.101321\discord.exe"
+        ));
+        assert!(is_core_discord_path(
+            dir,
+            r"c:\users\demo\appdata\local\discord\update.exe"
+        ));
+        assert!(is_core_discord_path(
+            dir,
+            r"c:\users\demo\appdata\local\temp\updater_bootstrap.exe"
+        ));
+        assert!(!is_core_discord_path(
+            dir,
+            r"c:\users\demo\appdata\local\discord\phoenix-2.0.101321\discordsystemhelper.exe"
+        ));
+        assert!(!is_core_discord_path(
+            dir,
+            r"c:\users\demo\appdata\local\discord\phoenix-2.0.101321\modules\discord_clips-0\discord_clips\discord_clips.exe"
+        ));
+    }
 }
