@@ -28,16 +28,19 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowTextW, KillTimer, LoadCursorW, LoadIconW, LoadImageW, MessageBoxW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HICON, HMENU, IDC_ARROW, IDI_APPLICATION,
-    IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG,
-    MSGFLT_ALLOW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORDLG,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETFONT, WM_TIMER,
-    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, IsWindowVisible, KillTimer, LoadCursorW,
+    LoadIconW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BS_DEFPUSHBUTTON,
+    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_EXSTYLE, HICON, HMENU, IDC_ARROW,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MB_ICONERROR, MB_OK,
+    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, SC_MINIMIZE, SM_CXSMICON, SM_CYSMICON,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLORDLG, WM_CTLCOLORSTATIC, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL,
+    WM_RBUTTONUP, WM_SETFONT, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const SS_LEFT: u32 = 0x0000;
@@ -80,6 +83,8 @@ struct AppState {
     bg_brush: HBRUSH,
     font_normal: HFONT,
     font_bold: HFONT,
+    h_tray: HWND,
+    h_main: HWND,
     h_status: HWND,
     h_edit_port: HWND,
     h_procs: HWND,
@@ -245,6 +250,8 @@ fn main() {
         bg_brush,
         font_normal,
         font_bold,
+        h_tray: ptr::null_mut(),
+        h_main: ptr::null_mut(),
         h_status: ptr::null_mut(),
         h_edit_port: ptr::null_mut(),
         h_procs: ptr::null_mut(),
@@ -266,6 +273,50 @@ fn main() {
     });
 
     unsafe {
+        let tray_cls_name = to_wide("DiscordSocksLauncherTrayHost");
+        let tray_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(tray_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: h_inst,
+            hIcon: ptr::null_mut(),
+            hCursor: ptr::null_mut(),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: tray_cls_name.as_ptr(),
+            hIconSm: ptr::null_mut(),
+        };
+        RegisterClassExW(&tray_wc);
+
+        let tray_title = to_wide("");
+        let tray_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            tray_cls_name.as_ptr(),
+            tray_title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            h_inst,
+            ptr::null(),
+        );
+        if tray_hwnd.is_null() {
+            show_error_box(&format!("创建托盘宿主窗口失败: {}", GetLastError()));
+            return;
+        }
+
+        let wm_tb = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
+        if wm_tb != 0 {
+            WM_TASKBAR_CREATED.store(wm_tb, Ordering::Release);
+            // 提权窗口必须显式放行 Medium IL 的 TaskbarCreated 广播
+            ChangeWindowMessageFilterEx(tray_hwnd, wm_tb, MSGFLT_ALLOW, ptr::null_mut());
+        }
+
         let cls_name = to_wide("DiscordSocksLauncherWnd");
 
         let wc = WNDCLASSEXW {
@@ -295,7 +346,7 @@ fn main() {
 
         let title = to_wide(WINDOW_TITLE);
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_APPWINDOW,
             cls_name.as_ptr(),
             title.as_ptr(),
             style,
@@ -303,16 +354,23 @@ fn main() {
             CW_USEDEFAULT,
             rect.right - rect.left,
             rect.bottom - rect.top,
-            ptr::null_mut(),
+            tray_hwnd,
             ptr::null_mut(),
             h_inst,
             ptr::null(),
         );
 
         if hwnd.is_null() {
+            DestroyWindow(tray_hwnd);
             show_error_box(&format!("创建主窗口失败: {}", GetLastError()));
             return;
         }
+
+        let app_mut = APP.get().unwrap() as *const AppState as *mut AppState;
+        (*app_mut).h_tray = tray_hwnd;
+        (*app_mut).h_main = hwnd;
+
+        add_tray_icon();
 
         // 启动时先展示状态面板，待 Discord 托盘图标就绪后自动隐藏到托盘
         show_window(hwnd);
@@ -334,13 +392,13 @@ fn startup_coordinator(hwnd: HWND) {
 
     if !ProxyEngine::is_proxy_process_running() {
         START_PHASE.store(0, Ordering::Release);
-        update_tray_tip(hwnd, "等待代理软件 (v2rayN) 启动...");
+        update_tray_tip("等待代理软件 (v2rayN) 启动...");
 
         while !SKIP_WAIT_FLAG.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(500));
             if ProxyEngine::is_proxy_process_running() {
                 START_PHASE.store(1, Ordering::Release);
-                update_tray_tip(hwnd, "检测到代理进程，等待 2 秒初始化...");
+                update_tray_tip("检测到代理进程，等待 2 秒初始化...");
                 for _ in 0..4 {
                     if SKIP_WAIT_FLAG.load(Ordering::Acquire) {
                         break;
@@ -355,11 +413,11 @@ fn startup_coordinator(hwnd: HWND) {
     match app.engine.start() {
         Ok(()) => {
             START_PHASE.store(2, Ordering::Release);
-            update_tray_tip(hwnd, "正在启动 Discord...");
-            app.engine.launch_discord();
+            update_tray_tip("正在启动 Discord...");
+            app.engine.launch_discord(hwnd);
 
             let start_wait = Instant::now();
-            while start_wait.elapsed() < Duration::from_secs(20) {
+            while start_wait.elapsed() < Duration::from_secs(30) {
                 if app.auto_hide_completed.load(Ordering::Acquire) {
                     break;
                 }
@@ -388,32 +446,22 @@ fn startup_coordinator(hwnd: HWND) {
                 app.perm_hold_auto_hide.store(true, Ordering::Release);
                 *app.last_alert_sig.write().unwrap() =
                     Some((perm.media_pid, perm.mic, perm.cam));
-                update_tray_tip(hwnd, "提醒: Discord 麦克风/摄像头权限未开启");
+                update_tray_tip("提醒: Discord 麦克风/摄像头权限未开启");
                 unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        hwnd,
-                        WM_PERM_ALERT,
-                        0,
-                        0,
-                    );
+                    PostMessageW(hwnd, WM_PERM_ALERT, 0, 0);
                 }
             } else {
                 let proxy = app.engine.relay.current_proxy();
-                update_tray_tip(hwnd, &format!("Discord 代理运行中 ({proxy})"));
+                update_tray_tip(&format!("Discord 代理运行中 ({proxy})"));
                 unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        hwnd,
-                        WM_AUTO_HIDE,
-                        0,
-                        0,
-                    );
+                    PostMessageW(hwnd, WM_AUTO_HIDE, 0, 0);
                 }
             }
         }
         Err(err) => {
             let leaked: &'static str = Box::leak(err.into_boxed_str());
             unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                PostMessageW(
                     hwnd,
                     WM_STARTUP_ERR,
                     leaked.as_ptr() as WPARAM,
@@ -424,17 +472,54 @@ fn startup_coordinator(hwnd: HWND) {
     }
 }
 
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TRAY => {
+            let event = (lparam as u32) & 0xFFFF;
+            if event == WM_LBUTTONDBLCLK {
+                let app = APP.get().unwrap();
+                if !app.h_main.is_null() {
+                    if app.visible.load(Ordering::Acquire) {
+                        hide_window(app.h_main);
+                    } else {
+                        show_window(app.h_main);
+                    }
+                }
+            } else if event == WM_RBUTTONUP {
+                show_tray_menu(hwnd);
+            }
+            0
+        }
+        WM_COMMAND => {
+            let app = APP.get().unwrap();
+            if !app.h_main.is_null() {
+                PostMessageW(app.h_main, WM_COMMAND, wparam, lparam);
+            }
+            0
+        }
+        _ => {
+            let wm_tb = WM_TASKBAR_CREATED.load(Ordering::Acquire);
+            if wm_tb != 0 && msg == wm_tb {
+                if let Some(app) = APP.get() {
+                    app.tray_added.store(false, Ordering::Release);
+                }
+                add_tray_icon();
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
-            let wm_tb = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
-            if wm_tb != 0 {
-                WM_TASKBAR_CREATED.store(wm_tb, Ordering::Release);
-                // 提权窗口必须显式放行 Medium IL 的 TaskbarCreated 广播
-                ChangeWindowMessageFilterEx(hwnd, wm_tb, MSGFLT_ALLOW, ptr::null_mut());
-            }
             build_ui(hwnd);
-            add_tray_icon(hwnd);
             SetTimer(hwnd, TIMER_WATCHDOG, 2000, None);
             0
         }
@@ -488,7 +573,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let app = APP.get().unwrap();
             if wparam == TIMER_WATCHDOG {
                 if !app.tray_added.load(Ordering::Acquire) {
-                    add_tray_icon(hwnd);
+                    add_tray_icon();
                 }
                 let phase = START_PHASE.load(Ordering::Acquire);
                 if phase >= 3 {
@@ -501,7 +586,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         if *prev_sig != Some(sig) {
                             *prev_sig = Some(sig);
                             drop(prev_sig);
-                            update_tray_tip(hwnd, "提醒: Discord 麦克风/摄像头权限未开启");
+                            update_tray_tip("提醒: Discord 麦克风/摄像头权限未开启");
                             if !app.visible.load(Ordering::Acquire) {
                                 show_window(hwnd);
                             } else {
@@ -517,7 +602,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                         if app.perm_hold_auto_hide.swap(false, Ordering::AcqRel) {
                             let proxy = app.engine.relay.current_proxy();
-                            update_tray_tip(hwnd, &format!("Discord 代理运行中 ({proxy})"));
+                            update_tray_tip(&format!("Discord 代理运行中 ({proxy})"));
                             if !app.auto_hide_completed.load(Ordering::Acquire)
                                 && app.visible.load(Ordering::Acquire)
                             {
@@ -571,7 +656,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         save_config(&app.config_path, new_port);
                         app.engine.relay.reset_udp_sessions();
                         set_text(app.h_edit_port, &new_port.to_string());
-                        update_tray_tip(hwnd, &format!("Discord 代理运行中 ({new_addr})"));
+                        update_tray_tip(&format!("Discord 代理运行中 ({new_addr})"));
                         refresh_ui_labels();
                     } else {
                         show_error_box("端口号无效，请输入 1 到 65535 之间的整数（例如 7890）。");
@@ -580,7 +665,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 ID_BTN_LAUNCH | ID_MENU_LAUNCH => {
                     SKIP_WAIT_FLAG.store(true, Ordering::Release);
                     if START_PHASE.load(Ordering::Acquire) >= 2 {
-                        app.engine.launch_discord();
+                        app.engine.launch_discord(hwnd);
                     }
                 }
                 ID_BTN_PERM_MIC => open_privacy_settings(hwnd, "ms-settings:privacy-microphone"),
@@ -592,19 +677,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             0
         }
-        WM_TRAY => {
-            let event = (lparam as u32) & 0xFFFF;
-            if event == WM_LBUTTONDBLCLK {
-                let app = APP.get().unwrap();
-                if app.visible.load(Ordering::Acquire) {
-                    hide_window(hwnd);
-                } else {
-                    show_window(hwnd);
-                }
-            } else if event == WM_RBUTTONUP {
-                show_tray_menu(hwnd);
+        WM_SYSCOMMAND => {
+            if (wparam & 0xFFF0) == SC_MINIMIZE as usize {
+                hide_window(hwnd);
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            0
         }
         WM_CLOSE => {
             hide_window(hwnd);
@@ -614,17 +693,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             PostQuitMessage(0);
             0
         }
-        _ => {
-            let wm_tb = WM_TASKBAR_CREATED.load(Ordering::Acquire);
-            if wm_tb != 0 && msg == wm_tb {
-                if let Some(app) = APP.get() {
-                    app.tray_added.store(false, Ordering::Release);
-                }
-                add_tray_icon(hwnd);
-                return 0;
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -844,6 +913,22 @@ unsafe fn set_text(hwnd: HWND, s: &str) {
 unsafe fn show_window(hwnd: HWND) {
     let app = APP.get().unwrap();
     app.visible.store(true, Ordering::Release);
+    if IsWindowVisible(hwnd) == 0 {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new_ex = (ex & !(WS_EX_TOOLWINDOW as isize)) | (WS_EX_APPWINDOW as isize);
+        if new_ex != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
     ShowWindow(hwnd, SW_SHOW);
     ShowWindow(hwnd, SW_RESTORE);
     SetForegroundWindow(hwnd);
@@ -858,6 +943,20 @@ unsafe fn hide_window(hwnd: HWND) {
     KillTimer(hwnd, TIMER_UI);
     KillTimer(hwnd, TIMER_PERM_HIDE);
     ShowWindow(hwnd, SW_HIDE);
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let new_ex = (ex & !(WS_EX_APPWINDOW as isize)) | (WS_EX_TOOLWINDOW as isize);
+    if new_ex != ex {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
 }
 
 fn fill_tray_tip(nid: &mut NOTIFYICONDATAW, text: &str) {
@@ -868,12 +967,15 @@ fn fill_tray_tip(nid: &mut NOTIFYICONDATAW, text: &str) {
     nid.szTip[copy_len] = 0;
 }
 
-unsafe fn add_tray_icon(hwnd: HWND) -> bool {
+unsafe fn add_tray_icon() -> bool {
     let app = APP.get().unwrap();
+    if app.h_tray.is_null() {
+        return false;
+    }
     let tip_text = app.tray_tip.read().unwrap().clone();
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
+    nid.hWnd = app.h_tray;
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
@@ -884,31 +986,34 @@ unsafe fn add_tray_icon(hwnd: HWND) -> bool {
     ok
 }
 
-fn update_tray_tip(hwnd: HWND, tip_text: &str) {
+fn update_tray_tip(tip_text: &str) {
     let Some(app) = APP.get() else {
         return;
     };
     *app.tray_tip.write().unwrap() = tip_text.to_string();
+    if app.h_tray.is_null() {
+        return;
+    }
 
     unsafe {
         if !app.tray_added.load(Ordering::Acquire) {
-            add_tray_icon(hwnd);
+            add_tray_icon();
             return;
         }
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
+        nid.hWnd = app.h_tray;
         nid.uID = 1;
         nid.uFlags = NIF_TIP;
         fill_tray_tip(&mut nid, tip_text);
         if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
             app.tray_added.store(false, Ordering::Release);
-            add_tray_icon(hwnd);
+            add_tray_icon();
         }
     }
 }
 
-unsafe fn show_tray_menu(hwnd: HWND) {
+unsafe fn show_tray_menu(tray_hwnd: HWND) {
     let menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_MENU_SHOW, to_wide("显示状态面板").as_ptr());
     AppendMenuW(menu, MF_STRING, ID_MENU_LAUNCH, to_wide("跳过等待 / 启动 Discord").as_ptr());
@@ -917,24 +1022,31 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
-    SetForegroundWindow(hwnd);
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, ptr::null());
+    SetForegroundWindow(tray_hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, tray_hwnd, ptr::null());
+    PostMessageW(tray_hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
 }
 
 unsafe fn shutdown_app(hwnd: HWND) {
-    if let Some(app) = APP.get() {
+    let tray_hwnd = if let Some(app) = APP.get() {
         app.engine.stop();
         app.engine.terminate_discord();
-    }
+        app.h_tray
+    } else {
+        ptr::null_mut()
+    };
     KillTimer(hwnd, TIMER_WATCHDOG);
     KillTimer(hwnd, TIMER_UI);
     KillTimer(hwnd, TIMER_PERM_HIDE);
-    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = 1;
-    Shell_NotifyIconW(NIM_DELETE, &nid);
+    if !tray_hwnd.is_null() {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = tray_hwnd;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        DestroyWindow(tray_hwnd);
+    }
     DestroyWindow(hwnd);
 }
 

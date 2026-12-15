@@ -5,18 +5,24 @@ use crate::windivert::{
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::fs;
 use std::net::SocketAddrV4;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, MAX_PATH, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, LUID, MAX_PATH, RECT};
 use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, GetExtendedUdpTable};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, DuplicateTokenEx, LookupPrivilegeValueW, SecurityImpersonation,
+    TokenPrimary, LUID_AND_ATTRIBUTES, SE_IMPERSONATE_NAME, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows_sys::Win32::System::Registry::{
@@ -24,16 +30,16 @@ use windows_sys::Win32::System::Registry::{
     KEY_READ, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-    CREATE_NEW_PROCESS_GROUP, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE, STARTUPINFOW,
+    CreateProcessW, CreateProcessWithTokenW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, TerminateProcess, CREATE_NEW_PROCESS_GROUP, PROCESS_INFORMATION,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, GW_OWNER, HWND_BOTTOM, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, WM_NCACTIVATE,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowRect,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    ShowWindow, GW_OWNER, SW_HIDE, WM_CLOSE,
 };
 
 const DISCORD_PHOENIX_TRAY_GUID: GUID = GUID {
@@ -285,7 +291,7 @@ impl ProxyEngine {
         self.pid_cache.write().unwrap().clear();
     }
 
-    pub fn launch_discord(self: &Arc<Self>) {
+    pub fn launch_discord(self: &Arc<Self>, fallback_fg: HWND) {
         let Ok(local_app) = std::env::var("LOCALAPPDATA") else {
             return;
         };
@@ -327,44 +333,24 @@ impl ProxyEngine {
 
         let (existing_hwnds, prev_fg): (HashSet<isize>, isize) = if use_hide_watcher {
             let existing = self
-                .collect_visible_discord_windows()
+                .collect_all_discord_windows()
                 .into_iter()
-                .map(|(h, _, _)| h as isize)
+                .filter(|w| w.visible)
+                .map(|w| w.hwnd as isize)
                 .collect();
-            let fg = unsafe { GetForegroundWindow() } as isize;
+            let cur_fg = unsafe { GetForegroundWindow() };
+            let fg = if !cur_fg.is_null() && unsafe { IsWindowVisible(cur_fg) } != 0 {
+                cur_fg as isize
+            } else {
+                fallback_fg as isize
+            };
             (existing, fg)
         } else {
             (HashSet::new(), 0)
         };
 
-        let mut cmd_wide: Vec<u16> = cmd_line.encode_utf16().chain(Some(0)).collect();
-        let dir_wide: Vec<u16> = work_dir.to_string_lossy().encode_utf16().chain(Some(0)).collect();
-
-        let launched = unsafe {
-            let mut si: STARTUPINFOW = std::mem::zeroed();
-            si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-
-            let ok = CreateProcessW(
-                ptr::null(),
-                cmd_wide.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                0,
-                CREATE_NEW_PROCESS_GROUP,
-                ptr::null(),
-                dir_wide.as_ptr(),
-                &si,
-                &mut pi,
-            );
-            if ok != 0 {
-                CloseHandle(pi.hProcess);
-                CloseHandle(pi.hThread);
-                true
-            } else {
-                false
-            }
-        };
+        let launched = try_spawn_medium_il(&cmd_line, &work_dir)
+            || spawn_high_il_fallback(&cmd_line, &work_dir);
 
         if launched && use_hide_watcher {
             self.initial_hide_done.store(false, Ordering::Release);
@@ -393,36 +379,90 @@ impl ProxyEngine {
         let _done = DoneGuard(&self.initial_hide_done);
 
         let prev_fg = prev_fg_raw as HWND;
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut hidden_hwnds = HashSet::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let minimize_to_tray = is_discord_minimize_to_tray_enabled();
+        let mut tray_ready_since: Option<Instant> = None;
 
         while self.running.load(Ordering::Acquire) && Instant::now() < deadline {
-            for (hwnd, w, h) in self.collect_visible_discord_windows() {
-                let key = hwnd as isize;
-                if w < 150 || h < 150 || existing_hwnds.contains(&key) || hidden_hwnds.contains(&key) {
-                    continue;
-                }
-                unsafe {
-                    hide_window_cleanly(hwnd, prev_fg);
-                }
-                hidden_hwnds.insert(key);
-                if w >= 500 && h >= 350 {
-                    // 短暂二次复查，防止 Phoenix 初始化末尾再次 ShowWindow 导致边框残留
-                    for _ in 0..6 {
+            let tray_ready = self.is_discord_tray_ready();
+            if tray_ready && tray_ready_since.is_none() {
+                tray_ready_since = Some(Instant::now());
+            }
+
+            let windows = self.collect_all_discord_windows();
+            if let Some(target) = windows.iter().find(|w| {
+                is_main_discord_window(w)
+                    && w.visible
+                    && !existing_hwnds.contains(&(w.hwnd as isize))
+            }) {
+                if tray_ready && target.cloaked == 0 {
+                    thread::sleep(Duration::from_millis(150));
+                    if unsafe { IsWindow(target.hwnd) != 0 && IsWindowVisible(target.hwnd) != 0 } {
+                        self.close_or_hide_main_window(target.hwnd, prev_fg, minimize_to_tray);
+                    }
+                    // 短暂复查 400ms，确认窗口已收起且未立即二次弹出
+                    let mut stayed_hidden = true;
+                    for _ in 0..8 {
                         if !self.running.load(Ordering::Acquire) {
                             break;
                         }
                         thread::sleep(Duration::from_millis(50));
-                        unsafe {
-                            if IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 {
-                                hide_window_cleanly(hwnd, prev_fg);
-                            }
+                        let reappeared = self.collect_all_discord_windows().into_iter().any(|w| {
+                            is_main_discord_window(&w)
+                                && w.visible
+                                && !existing_hwnds.contains(&(w.hwnd as isize))
+                        });
+                        if reappeared {
+                            stayed_hidden = false;
+                            break;
                         }
                     }
+                    if stayed_hidden {
+                        return;
+                    }
+                } else if tray_ready
+                    && target.cloaked != 0
+                    && tray_ready_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(3))
+                {
+                    self.close_or_hide_main_window(target.hwnd, prev_fg, minimize_to_tray);
+                    return;
+                }
+            } else if tray_ready_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(2500))
+            {
+                return;
+            }
+
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn close_or_hide_main_window(&self, hwnd: HWND, prev_fg: HWND, minimize_to_tray: bool) {
+        if minimize_to_tray {
+            unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            for _ in 0..30 {
+                thread::sleep(Duration::from_millis(50));
+                if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 } {
+                    dwm_flush();
                     return;
                 }
             }
-            thread::sleep(Duration::from_millis(50));
+        }
+
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+            dwm_flush();
+            if GetForegroundWindow() == hwnd
+                && !prev_fg.is_null()
+                && prev_fg != hwnd
+                && IsWindow(prev_fg) != 0
+                && IsWindowVisible(prev_fg) != 0
+            {
+                SetForegroundWindow(prev_fg);
+                dwm_flush();
+            }
         }
     }
 
@@ -542,17 +582,17 @@ impl ProxyEngine {
         guids
     }
 
-    fn collect_visible_discord_windows(&self) -> Vec<(HWND, i32, i32)> {
+    fn collect_all_discord_windows(&self) -> Vec<DiscordWindowInfo> {
         struct EnumCtx<'a> {
             engine: &'a ProxyEngine,
-            results: Vec<(HWND, i32, i32)>,
+            results: Vec<DiscordWindowInfo>,
         }
 
         unsafe extern "system" fn enum_discord_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            if IsWindowVisible(hwnd) == 0 || !GetWindow(hwnd, GW_OWNER).is_null() {
+            let ctx = &mut *(lparam as *mut EnumCtx<'_>);
+            if !GetWindow(hwnd, GW_OWNER).is_null() {
                 return 1;
             }
-            let ctx = &mut *(lparam as *mut EnumCtx<'_>);
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, &mut pid);
             if pid <= 4 || !ctx.engine.is_discord_pid(pid) {
@@ -565,9 +605,19 @@ impl ProxyEngine {
             }
             let mut rect: RECT = std::mem::zeroed();
             if GetWindowRect(hwnd, &mut rect) != 0 {
-                let w = rect.right - rect.left;
-                let h = rect.bottom - rect.top;
-                ctx.results.push((hwnd, w, h));
+                let width = rect.right - rect.left;
+                let height = rect.bottom - rect.top;
+                let visible = IsWindowVisible(hwnd) != 0;
+                let cloaked = get_window_cloaked(hwnd);
+                let class_name = get_window_class_name(hwnd);
+                ctx.results.push(DiscordWindowInfo {
+                    hwnd,
+                    class_name,
+                    visible,
+                    cloaked,
+                    width,
+                    height,
+                });
             }
             1
         }
@@ -830,41 +880,279 @@ impl ProxyEngine {
     }
 }
 
-unsafe fn hide_window_cleanly(hwnd: HWND, prev_fg: HWND) {
-    // 1. 通知非客户区失活，去掉 Windows 11 紫色激活边框
-    let _ = SendMessageTimeoutW(
-        hwnd,
-        WM_NCACTIVATE,
-        0,
-        0,
-        SMTO_ABORTIFHUNG,
-        200,
-        ptr::null_mut(),
-    );
-    // 2. 压至 Z 序底部并强制 DWM 重算非客户区框架与阴影，同时隐藏（不置最小化标志，确保托盘单击可直接恢复）
-    SetWindowPos(
-        hwnd,
-        HWND_BOTTOM,
-        0,
-        0,
-        0,
-        0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_HIDEWINDOW,
-    );
-    ShowWindow(hwnd, SW_HIDE);
+struct HandleGuard(HANDLE);
 
-    // 3. 将前台焦点切回原激活窗口（或桌面 Shell），触发 DWM 立刻销毁残留边框/阴影
-    let target_fg = if !prev_fg.is_null()
-        && prev_fg != hwnd
-        && IsWindow(prev_fg) != 0
-        && IsWindowVisible(prev_fg) != 0
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct DiscordWindowInfo {
+    hwnd: HWND,
+    class_name: String,
+    visible: bool,
+    cloaked: u32,
+    width: i32,
+    height: i32,
+}
+
+fn is_main_discord_window(w: &DiscordWindowInfo) -> bool {
+    !w.class_name.eq_ignore_ascii_case("tray_icon_app")
+        && (w.class_name == "Zed::Window" || (w.width >= 500 && w.height >= 350))
+}
+
+fn enable_impersonate_privilege() {
+    unsafe {
+        let mut raw_token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut raw_token,
+        ) == 0
+        {
+            return;
+        }
+        let _token = HandleGuard(raw_token);
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        if LookupPrivilegeValueW(ptr::null(), SE_IMPERSONATE_NAME, &mut luid) == 0 {
+            return;
+        }
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        AdjustTokenPrivileges(raw_token, 0, &tp, 0, ptr::null_mut(), ptr::null_mut());
+    }
+}
+
+fn try_spawn_medium_il(cmd_line: &str, work_dir: &Path) -> bool {
+    let mut shell_hwnd: HWND = ptr::null_mut();
+    for _ in 0..20 {
+        shell_hwnd = unsafe { GetShellWindow() };
+        if !shell_hwnd.is_null() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    if shell_hwnd.is_null() {
+        return false;
+    }
+
+    let mut shell_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+    }
+    if shell_pid <= 4 {
+        return false;
+    }
+
+    enable_impersonate_privilege();
+
+    let raw_proc = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, shell_pid) };
+    if raw_proc.is_null() {
+        return false;
+    }
+    let shell_proc = HandleGuard(raw_proc);
+
+    let mut raw_shell_token: HANDLE = ptr::null_mut();
+    if unsafe { OpenProcessToken(shell_proc.0, TOKEN_DUPLICATE, &mut raw_shell_token) } == 0 {
+        return false;
+    }
+    let shell_token = HandleGuard(raw_shell_token);
+
+    const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+    const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+    let mut raw_primary: HANDLE = ptr::null_mut();
+    if unsafe {
+        DuplicateTokenEx(
+            shell_token.0,
+            TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
+            ptr::null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut raw_primary,
+        )
+    } == 0
     {
-        prev_fg
-    } else {
-        GetShellWindow()
+        return false;
+    }
+    let primary_token = HandleGuard(raw_primary);
+
+    let mut cmd_wide = to_wide_str(cmd_line);
+    let dir_wide: Vec<u16> = work_dir.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+
+    unsafe {
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+        let ok = CreateProcessWithTokenW(
+            primary_token.0,
+            0,
+            ptr::null(),
+            cmd_wide.as_mut_ptr(),
+            CREATE_NEW_PROCESS_GROUP,
+            ptr::null(),
+            dir_wide.as_ptr(),
+            &si,
+            &mut pi,
+        );
+        if ok != 0 {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn spawn_high_il_fallback(cmd_line: &str, work_dir: &Path) -> bool {
+    let mut cmd_wide = to_wide_str(cmd_line);
+    let dir_wide: Vec<u16> = work_dir.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessW(
+            ptr::null(),
+            cmd_wide.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            CREATE_NEW_PROCESS_GROUP,
+            ptr::null(),
+            dir_wide.as_ptr(),
+            &si,
+            &mut pi,
+        );
+        if ok != 0 {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn is_discord_minimize_to_tray_enabled() -> bool {
+    let Ok(app_data) = std::env::var("APPDATA") else {
+        return true;
     };
-    if !target_fg.is_null() && target_fg != hwnd {
-        SetForegroundWindow(target_fg);
+    let path = PathBuf::from(app_data).join("discord").join("settings.json");
+    let Ok(content) = fs::read_to_string(path) else {
+        return true;
+    };
+    parse_minimize_to_tray(&content)
+}
+
+fn parse_minimize_to_tray(json: &str) -> bool {
+    const NEEDLE: &str = "\"MINIMIZE_TO_TRAY\"";
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = json[search_from..].find(NEEDLE) {
+        let key_start = search_from + rel_idx;
+        let mut rest = json[key_start + NEEDLE.len()..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            rest = after_colon.trim_start();
+            if let Some(after_false) = rest.strip_prefix("false") {
+                let next_ok = after_false.chars().next().is_none_or(|c| {
+                    c == ',' || c == '}' || c.is_ascii_whitespace()
+                });
+                if next_ok {
+                    return false;
+                }
+            }
+            return true;
+        }
+        search_from = key_start + NEEDLE.len();
+    }
+    true
+}
+
+type FnDwmFlush = unsafe extern "system" fn() -> i32;
+type FnDwmGetWindowAttribute = unsafe extern "system" fn(HWND, u32, *mut c_void, u32) -> i32;
+const DWMWA_CLOAKED: u32 = 14;
+
+struct DwmApi {
+    flush: Option<FnDwmFlush>,
+    get_attr: Option<FnDwmGetWindowAttribute>,
+}
+
+static DWM_API: OnceLock<Option<DwmApi>> = OnceLock::new();
+
+fn get_dwm_api() -> Option<&'static DwmApi> {
+    DWM_API
+        .get_or_init(|| unsafe {
+            let dll = to_wide_str("dwmapi.dll");
+            let module = LoadLibraryW(dll.as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            let flush = GetProcAddress(module, b"DwmFlush\0".as_ptr())
+                .map(|p| std::mem::transmute::<_, FnDwmFlush>(p));
+            let get_attr = GetProcAddress(module, b"DwmGetWindowAttribute\0".as_ptr())
+                .map(|p| std::mem::transmute::<_, FnDwmGetWindowAttribute>(p));
+            Some(DwmApi { flush, get_attr })
+        })
+        .as_ref()
+}
+
+fn dwm_flush() {
+    if let Some(api) = get_dwm_api() {
+        if let Some(func) = api.flush {
+            unsafe {
+                let _ = func();
+            }
+        }
+    }
+}
+
+fn get_window_cloaked(hwnd: HWND) -> u32 {
+    let Some(api) = get_dwm_api() else {
+        return 0;
+    };
+    let Some(func) = api.get_attr else {
+        return 0;
+    };
+    let mut cloaked = 0u32;
+    let hr = unsafe {
+        func(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if hr == 0 {
+        cloaked
+    } else {
+        0
+    }
+}
+
+fn get_window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 0 {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        String::new()
     }
 }
 
@@ -1173,8 +1461,21 @@ fn find_owner_pid(protocol: u8, local_port: u16, is_ipv6: bool) -> u32 {
 mod tests {
     use super::{
         guid_eq, is_core_discord_path, is_media_capable_discord_path, is_proxied_discord_path,
-        parse_guid, parse_version_segments, CapStatus, PermissionReport, DISCORD_PHOENIX_TRAY_GUID,
+        parse_guid, parse_minimize_to_tray, parse_version_segments, CapStatus, PermissionReport,
+        DISCORD_PHOENIX_TRAY_GUID,
     };
+
+    #[test]
+    fn parse_minimize_to_tray_handles_defaults_and_explicit_values() {
+        assert!(parse_minimize_to_tray("{}"));
+        assert!(parse_minimize_to_tray(r#"{"MINIMIZE_TO_TRAY": true}"#));
+        assert!(!parse_minimize_to_tray(r#"{"MINIMIZE_TO_TRAY": false}"#));
+        assert!(!parse_minimize_to_tray(
+            "{\n  \"IS_MAXIMIZED\": false,\n  \"MINIMIZE_TO_TRAY\" : false,\n  \"OPEN_ON_STARTUP\": true\n}"
+        ));
+        assert!(parse_minimize_to_tray(r#"{"OTHER_MINIMIZE_TO_TRAY": false}"#));
+        assert!(!parse_minimize_to_tray(r#"{"OPEN_ON_STARTUP": true, "MINIMIZE_TO_TRAY": false}"#));
+    }
 
     #[test]
     fn media_capable_paths_and_permission_report_work() {
